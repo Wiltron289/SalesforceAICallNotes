@@ -53,6 +53,8 @@ The payload uses a structured, nested format. All sections are optional — send
 
 ```json
 {
+  "meeting_id": "mtg_abc123",
+  "customer_email": "jane.doe@acme.com",
   "call_summary": {
     "customer_profile": "Mid-market SaaS company evaluating CRM migration",
     "topics_discussed": "CRM migration, pricing, timeline",
@@ -93,6 +95,13 @@ The payload uses a structured, nested format. All sections are optional — send
 ```
 
 ### Field Reference
+
+#### Top-level scalars
+
+| Field | Type | Salesforce Field | Max Size |
+|---|---|---|---|
+| `meeting_id` | String | `Meeting_ID__c` | 255 chars |
+| `customer_email` | String (email) | `Customer_Email__c` | — |
 
 #### `call_summary` — Call-level insights
 
@@ -141,6 +150,33 @@ The payload uses a structured, nested format. All sections are optional — send
 |---|---|
 | `Name` | Auto-number (`ACN-0001`, `ACN-0002`, ...) |
 | `Raw_Payload__c` | The entire JSON request body is automatically stored (up to 131,072 chars). No action needed from the caller. |
+| `Contact__c` | Auto-matched from Event or Contact email lookup |
+| `Lead__c` | Auto-matched from Event WhoId (Lead) or Lead email lookup |
+| `Account__c` | Auto-matched from Event WhatId, Opportunity.AccountId, or Contact.AccountId |
+| `Opportunity__c` | Auto-matched when Event WhatId is an Opportunity |
+| `Event_ID__c` | The Salesforce Event Id that was matched (Text, not a lookup) |
+
+### Auto-Matching Behavior
+
+When a call note is created, the system automatically attempts to link it to existing Salesforce records using a two-tier strategy:
+
+**Tier 1 — Match by Meeting ID:**
+If `meeting_id` is provided, the system looks for a Salesforce Event whose `Location` field matches the meeting ID. If found, `Contact__c`, `Account__c`, `Opportunity__c`, and `Event_ID__c` are populated from the Event's `WhoId` and `WhatId`.
+
+**Tier 2 — Match by Customer Email:**
+If Tier 1 finds no match and `customer_email` is provided, the system:
+1. Looks up a Contact by email address
+2. Finds the Contact's most recent Event (by `ActivityDateTime`)
+3. Populates lookups from that Event's `WhoId`/`WhatId`
+4. If no Event exists for the Contact, still sets `Contact__c` and derives `Account__c` from the Contact's Account
+5. If no Contact is found, looks up a Lead by email and finds the Lead's most recent Event
+
+**Field derivation from Events:**
+- Event `WhoId` → `Contact__c` (when WhoId prefix is `003`) or `Lead__c` (when WhoId prefix is `00Q`)
+- Event `WhatId` → `Opportunity__c` (when WhatId is an Opportunity) → `Account__c` from `Opportunity.AccountId`
+- Event `WhatId` → `Account__c` (when WhatId is an Account)
+
+All matching is best-effort — if no matches are found, the record is still created successfully with null lookup fields.
 
 ### Notes on array fields
 - Array fields (`String[]` and `Object[]`) are stored as JSON strings on the Salesforce record

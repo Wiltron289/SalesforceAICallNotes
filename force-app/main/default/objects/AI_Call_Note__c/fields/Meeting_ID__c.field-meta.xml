@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
-    <fullName>External_Call_ID__c</fullName>
-    <label>External Call ID</label>
+    <fullName>Meeting_ID__c</fullName>
+    <label>Meeting ID</label>
     <type>Text</type>
     <length>255</length>
     <required>false</required>
-    <unique>true</unique>
-    <externalId>true</externalId>
+    <unique>false</unique>
     <caseSensitive>false</caseSensitive>
 </CustomField>

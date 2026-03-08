@@ -21,17 +21,34 @@ private class AICallNoteServiceTest {
         System.assertNotEquals(null, res.recordId);
 
         AI_Call_Note__c note = [
-            SELECT Customer_Profile__c, Topics_Discussed__c, Main_Challenges__c,
+            SELECT Meeting_ID__c, Customer_Email__c,
+                   Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c,
+                   Customer_Profile__c, Topics_Discussed__c, Main_Challenges__c,
                    Overall_Tone__c, Deal_Momentum__c, Transcript_Partial__c,
                    Company_Size__c, Industry__c, Budget_Signals__c, Timeline_Signals__c,
                    Current_Tools__c, Pain_Points__c, Stakeholders__c,
                    Pricing_Discussion__c, Implementation_Onboarding__c,
                    Product_Areas_Discussed__c, Feature_Questions__c, Integration_Topics__c,
                    Risks_Or_Objections__c, Agreed_Next_Steps__c, Action_Items_JSON__c,
-                   Raw_Payload__c
+                   Raw_Payload__c,
+                   Customer_Story__c, Inception_Or_Switcher__c, Decision_Maker_Identified__c,
+                   Business_Challenges__c, Best_Product_Fit_Identified__c,
+                   Features_Benefits_Discussed__c, Budget_Confirmed__c,
+                   Timeline_Confirmed__c, Verbal_Commit__c
             FROM AI_Call_Note__c
             WHERE Id = :res.recordId
         ];
+
+        // auto-match lookups — no matching data in this test
+        System.assertEquals(null, note.Contact__c);
+        System.assertEquals(null, note.Account__c);
+        System.assertEquals(null, note.Opportunity__c);
+        System.assertEquals(null, note.Event_ID__c);
+        System.assertEquals(null, note.Lead__c);
+
+        // top-level fields
+        System.assertEquals('mtg_abc123', note.Meeting_ID__c);
+        System.assertEquals('jane.doe@acme.com', note.Customer_Email__c);
 
         // call_summary scalars
         System.assertEquals('Mid-market SaaS company evaluating CRM migration', note.Customer_Profile__c);
@@ -63,6 +80,17 @@ private class AICallNoteServiceTest {
         System.assert(note.Risks_Or_Objections__c.contains('budget freeze'));
         System.assert(note.Agreed_Next_Steps__c.contains('Send proposal'));
         System.assert(note.Action_Items_JSON__c.contains('Prepare ROI deck'));
+
+        // qualification
+        System.assert(note.Customer_Story__c.contains('Mama Bear Bookkeeping'));
+        System.assertEquals('Switcher', note.Inception_Or_Switcher__c);
+        System.assertEquals(true, note.Decision_Maker_Identified__c);
+        System.assert(note.Business_Challenges__c.contains('manual payroll'));
+        System.assertEquals(true, note.Best_Product_Fit_Identified__c);
+        System.assert(note.Features_Benefits_Discussed__c.contains('Automated payroll'));
+        System.assertEquals(true, note.Budget_Confirmed__c);
+        System.assertEquals(true, note.Timeline_Confirmed__c);
+        System.assertEquals(false, note.Verbal_Commit__c);
 
         // Raw_Payload__c always captured
         System.assertNotEquals(null, note.Raw_Payload__c);
@@ -142,10 +170,218 @@ private class AICallNoteServiceTest {
         System.assertEquals(400, RestContext.response.statusCode);
     }
 
+    // =====================================================================
+    // Auto-match tests
+    // =====================================================================
+
+    /** Tier 1: Event matched by Location = meeting_id. WhatId = Opportunity. */
+    @isTest
+    static void testCreateCallNote_AutoMatchTier1_MeetingId() {
+        // Setup: Account → Contact → Opportunity → Event (Location = meeting ID)
+        Account acct = new Account(Name = 'Tier1 Corp');
+        insert acct;
+        Contact con = new Contact(FirstName = 'Tier1', LastName = 'User',
+                                  Email = 'tier1@example.com', AccountId = acct.Id);
+        insert con;
+        Opportunity opp = new Opportunity(Name = 'Tier1 Deal', StageName = 'Prospecting',
+                                          CloseDate = Date.today().addDays(30),
+                                          AccountId = acct.Id, Source__c = 'Other');
+        insert opp;
+        Event evt = new Event(Subject = 'Call', WhoId = con.Id, WhatId = opp.Id,
+                              Location = 'mtg_tier1_001',
+                              ActivityDateTime = Datetime.now(),
+                              DurationInMinutes = 30);
+        insert evt;
+
+        // Build payload with matching meeting_id
+        Map<String, Object> body = new Map<String, Object>{
+            'meeting_id' => 'mtg_tier1_001',
+            'customer_email' => 'tier1@example.com'
+        };
+
+        RestRequest req = new RestRequest();
+        req.requestURI = '/services/apexrest/ai-call-notes';
+        req.httpMethod = 'POST';
+        req.requestBody = Blob.valueOf(JSON.serialize(body));
+        RestContext.request = req;
+        RestContext.response = new RestResponse();
+
+        Test.startTest();
+        AICallNoteService.CallNoteResponse res = AICallNoteService.createCallNote();
+        Test.stopTest();
+
+        System.assert(res.success, 'Expected success but got: ' + res.message);
+
+        AI_Call_Note__c note = [
+            SELECT Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c
+            FROM AI_Call_Note__c WHERE Id = :res.recordId
+        ];
+        System.assertEquals(con.Id, note.Contact__c, 'Contact should be set from Event WhoId');
+        System.assertEquals(acct.Id, note.Account__c, 'Account should be derived from Opportunity');
+        System.assertEquals(opp.Id, note.Opportunity__c, 'Opportunity should be set from Event WhatId');
+        System.assertEquals(evt.Id, note.Event_ID__c, 'Event_ID should be stored');
+        System.assertEquals(null, note.Lead__c, 'Lead should be null (WhoId is Contact)');
+    }
+
+    /** Tier 2: No Event matches meeting_id. Contact found by email → most recent Event with WhatId = Account. */
+    @isTest
+    static void testCreateCallNote_AutoMatchTier2_CustomerEmail() {
+        Account acct = new Account(Name = 'Tier2 Corp');
+        insert acct;
+        Contact con = new Contact(FirstName = 'Tier2', LastName = 'User',
+                                  Email = 'tier2@example.com', AccountId = acct.Id);
+        insert con;
+        // Event linked to Contact but Location does NOT match the meeting_id
+        Event evt = new Event(Subject = 'Follow-up', WhoId = con.Id, WhatId = acct.Id,
+                              Location = 'some_other_location',
+                              ActivityDateTime = Datetime.now(),
+                              DurationInMinutes = 30);
+        insert evt;
+
+        Map<String, Object> body = new Map<String, Object>{
+            'meeting_id' => 'mtg_no_match',
+            'customer_email' => 'tier2@example.com'
+        };
+
+        RestRequest req = new RestRequest();
+        req.requestURI = '/services/apexrest/ai-call-notes';
+        req.httpMethod = 'POST';
+        req.requestBody = Blob.valueOf(JSON.serialize(body));
+        RestContext.request = req;
+        RestContext.response = new RestResponse();
+
+        Test.startTest();
+        AICallNoteService.CallNoteResponse res = AICallNoteService.createCallNote();
+        Test.stopTest();
+
+        System.assert(res.success, 'Expected success but got: ' + res.message);
+
+        AI_Call_Note__c note = [
+            SELECT Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c
+            FROM AI_Call_Note__c WHERE Id = :res.recordId
+        ];
+        System.assertEquals(con.Id, note.Contact__c, 'Contact should be set from email lookup');
+        System.assertEquals(acct.Id, note.Account__c, 'Account should be set from Event WhatId');
+        System.assertEquals(null, note.Opportunity__c, 'Opportunity should be null (WhatId is Account)');
+        System.assertEquals(evt.Id, note.Event_ID__c, 'Event_ID should be stored');
+        System.assertEquals(null, note.Lead__c, 'Lead should be null (matched Contact)');
+    }
+
+    /** Contact found by email, no Event exists → Account derived from Contact.AccountId. */
+    @isTest
+    static void testCreateCallNote_AutoMatch_AccountFromContact() {
+        Account acct = new Account(Name = 'ContactOnly Corp');
+        insert acct;
+        Contact con = new Contact(FirstName = 'NoEvent', LastName = 'User',
+                                  Email = 'noevent@example.com', AccountId = acct.Id);
+        insert con;
+
+        Map<String, Object> body = new Map<String, Object>{
+            'customer_email' => 'noevent@example.com'
+        };
+
+        RestRequest req = new RestRequest();
+        req.requestURI = '/services/apexrest/ai-call-notes';
+        req.httpMethod = 'POST';
+        req.requestBody = Blob.valueOf(JSON.serialize(body));
+        RestContext.request = req;
+        RestContext.response = new RestResponse();
+
+        Test.startTest();
+        AICallNoteService.CallNoteResponse res = AICallNoteService.createCallNote();
+        Test.stopTest();
+
+        System.assert(res.success, 'Expected success but got: ' + res.message);
+
+        AI_Call_Note__c note = [
+            SELECT Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c
+            FROM AI_Call_Note__c WHERE Id = :res.recordId
+        ];
+        System.assertEquals(con.Id, note.Contact__c, 'Contact should be set from email lookup');
+        System.assertEquals(acct.Id, note.Account__c, 'Account should be derived from Contact');
+        System.assertEquals(null, note.Opportunity__c, 'Opportunity should be null');
+        System.assertEquals(null, note.Event_ID__c, 'Event_ID should be null (no Event)');
+        System.assertEquals(null, note.Lead__c, 'Lead should be null (matched Contact)');
+    }
+
+    /** No matching records at all — all lookups null, record still created. */
+    @isTest
+    static void testCreateCallNote_AutoMatch_NoMatchFound() {
+        Map<String, Object> body = new Map<String, Object>{
+            'meeting_id' => 'mtg_nonexistent',
+            'customer_email' => 'nobody@nowhere.com'
+        };
+
+        RestRequest req = new RestRequest();
+        req.requestURI = '/services/apexrest/ai-call-notes';
+        req.httpMethod = 'POST';
+        req.requestBody = Blob.valueOf(JSON.serialize(body));
+        RestContext.request = req;
+        RestContext.response = new RestResponse();
+
+        Test.startTest();
+        AICallNoteService.CallNoteResponse res = AICallNoteService.createCallNote();
+        Test.stopTest();
+
+        System.assert(res.success, 'Expected success but got: ' + res.message);
+
+        AI_Call_Note__c note = [
+            SELECT Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c
+            FROM AI_Call_Note__c WHERE Id = :res.recordId
+        ];
+        System.assertEquals(null, note.Contact__c, 'Contact should be null');
+        System.assertEquals(null, note.Account__c, 'Account should be null');
+        System.assertEquals(null, note.Opportunity__c, 'Opportunity should be null');
+        System.assertEquals(null, note.Event_ID__c, 'Event_ID should be null');
+        System.assertEquals(null, note.Lead__c, 'Lead should be null');
+    }
+
+    /** Tier 1: Event matched by Location = meeting_id. WhoId = Lead (00Q prefix). */
+    @isTest
+    static void testCreateCallNote_AutoMatchTier1_Lead() {
+        Lead ld = new Lead(FirstName = 'LeadTier1', LastName = 'Prospect',
+                           Email = 'leadtier1@example.com', Company = 'Lead Corp');
+        insert ld;
+        Event evt = new Event(Subject = 'Intro Call', WhoId = ld.Id,
+                              Location = 'mtg_lead_001',
+                              ActivityDateTime = Datetime.now(),
+                              DurationInMinutes = 30);
+        insert evt;
+
+        Map<String, Object> body = new Map<String, Object>{
+            'meeting_id' => 'mtg_lead_001',
+            'customer_email' => 'leadtier1@example.com'
+        };
+
+        RestRequest req = new RestRequest();
+        req.requestURI = '/services/apexrest/ai-call-notes';
+        req.httpMethod = 'POST';
+        req.requestBody = Blob.valueOf(JSON.serialize(body));
+        RestContext.request = req;
+        RestContext.response = new RestResponse();
+
+        Test.startTest();
+        AICallNoteService.CallNoteResponse res = AICallNoteService.createCallNote();
+        Test.stopTest();
+
+        System.assert(res.success, 'Expected success but got: ' + res.message);
+
+        AI_Call_Note__c note = [
+            SELECT Contact__c, Account__c, Opportunity__c, Event_ID__c, Lead__c
+            FROM AI_Call_Note__c WHERE Id = :res.recordId
+        ];
+        System.assertEquals(ld.Id, note.Lead__c, 'Lead should be set from Event WhoId');
+        System.assertEquals(null, note.Contact__c, 'Contact should be null (WhoId is Lead)');
+        System.assertEquals(evt.Id, note.Event_ID__c, 'Event_ID should be stored');
+    }
+
     // --- Test data builder ---
 
     private static String buildFullPayload() {
         Map<String, Object> body = new Map<String, Object>();
+
+        body.put('meeting_id', 'mtg_abc123');
+        body.put('customer_email', 'jane.doe@acme.com');
 
         body.put('call_summary', new Map<String, Object>{
             'customer_profile' => 'Mid-market SaaS company evaluating CRM migration',
@@ -187,6 +423,18 @@ private class AICallNoteServiceTest {
         body.put('action_items', new List<Object>{
             new Map<String, Object>{ 'task' => 'Prepare ROI deck', 'owner' => 'AE', 'timing' => 'Before next call' },
             new Map<String, Object>{ 'task' => 'Share API docs', 'owner' => 'SE', 'timing' => 'Tomorrow' }
+        });
+
+        body.put('qualification', new Map<String, Object>{
+            'customer_story' => 'Mama Bear Bookkeeping is a small bookkeeping firm serving local businesses.',
+            'inception_or_switcher' => 'Switcher',
+            'decision_maker_identified' => 'True',
+            'business_challenges' => 'Spending too much time on manual payroll runs across multiple clients.',
+            'best_product_fit_identified' => 'True',
+            'features_and_benefits_discussed' => 'Automated payroll runs, multi-client dashboard, tax filing integration',
+            'budget_confirmed' => 'True',
+            'timeline_confirmed' => 'True',
+            'verbal_commit' => 'False'
         });
 
         return JSON.serialize(body);

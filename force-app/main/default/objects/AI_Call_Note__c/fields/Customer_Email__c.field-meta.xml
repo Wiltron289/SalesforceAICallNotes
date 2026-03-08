@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
-    <fullName>Call_Date_Time__c</fullName>
-    <label>Call Date/Time</label>
-    <type>DateTime</type>
+    <fullName>Customer_Email__c</fullName>
+    <label>Customer Email</label>
+    <type>Email</type>
     <required>false</required>
+    <unique>false</unique>
 </CustomField>
