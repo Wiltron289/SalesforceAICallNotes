@@ -5,6 +5,8 @@ REST endpoint in Salesforce that receives AI-generated call notes from Zoom and 
 
 On insert, qualification fields automatically sync to the related Opportunity (if one exists) without overwriting existing data.
 
+Additionally, the project includes **Talkdesk Activity qualification parsing** — automatically extracts qualification data from `talkdesk__Notes__c` (markdown-bold `**Header:** value` format), populates 9 custom fields on `talkdesk__Talkdesk_Activity__c`, and syncs to the related Opportunity with the same guardrails. Controlled by a CMDT kill switch (`Talkdesk_Qualification_Config__mdt`) with per-user rollout capability.
+
 ## How It Works (End-to-End Flow)
 
 1. **AI processes a recorded call** — generates a structured JSON summary with call details, customer context, discussion points, action items, and qualification data.
@@ -37,21 +39,32 @@ SalesforceAICallNotes/
 └── force-app/main/default/
     ├── classes/
     │   ├── AICallNoteService.cls              # REST endpoint (@RestResource)
-    │   ├── AICallNoteService.cls-meta.xml
     │   ├── AICallNoteServiceTest.cls          # Test class (9 tests)
-    │   ├── AICallNoteServiceTest.cls-meta.xml
-    │   ├── AICallNoteQualificationSync.cls          # Opp sync handler
-    │   ├── AICallNoteQualificationSync.cls-meta.xml
-    │   ├── AICallNoteQualificationSyncTest.cls      # Test class (4 tests)
-    │   └── AICallNoteQualificationSyncTest.cls-meta.xml
+    │   ├── AICallNoteQualificationSync.cls    # Opp sync handler (AI Call Notes)
+    │   ├── AICallNoteQualificationSyncTest.cls # Test class (4 tests)
+    │   ├── TalkdeskNotesParser.cls            # Parses **Header:** value format from notes
+    │   ├── TalkdeskNotesParserTest.cls        # Test class (7 tests)
+    │   ├── TalkdeskQualificationHandler.cls   # Trigger handler (parse + sync orchestration)
+    │   ├── TalkdeskQualificationHandlerTest.cls # Test class (6 tests)
+    │   ├── TalkdeskQualificationSync.cls      # Opp sync handler (Talkdesk Activities)
+    │   └── (+ corresponding .cls-meta.xml files)
     ├── triggers/
-    │   ├── AICallNoteTrigger.trigger          # After insert → calls sync handler
-    │   └── AICallNoteTrigger.trigger-meta.xml
+    │   ├── AICallNoteTrigger.trigger          # After insert → AI Call Note sync
+    │   ├── TalkdeskQualificationTrigger.trigger # Before insert + after insert/update → Talkdesk sync
+    │   └── (+ corresponding .trigger-meta.xml files)
+    ├── customMetadata/
+    │   └── Talkdesk_Qualification_Config.Default.md-meta.xml  # Kill switch (ships OFF)
     ├── permissionsets/
     │   └── AI_Call_Notes_Read_All.permissionset-meta.xml
-    └── objects/AI_Call_Note__c/
-        ├── AI_Call_Note__c.object-meta.xml
-        └── fields/   (38 field XMLs)
+    └── objects/
+        ├── AI_Call_Note__c/
+        │   ├── AI_Call_Note__c.object-meta.xml
+        │   └── fields/   (38 field XMLs)
+        ├── talkdesk__Talkdesk_Activity__c/
+        │   └── fields/   (9 qualification field XMLs)
+        └── Talkdesk_Qualification_Config__mdt/
+            ├── Talkdesk_Qualification_Config__mdt.object-meta.xml
+            └── fields/   (Is_Active__c, User_Mode__c, User_Ids__c)
 ```
 
 ## Custom Object: AI_Call_Note__c
@@ -143,8 +156,8 @@ The AI output sends boolean values as strings (`"True"`, `"False"`) rather than 
 
 ## Tests
 ```bash
-# Run all tests (13 total)
-sf apex run test -n AICallNoteServiceTest -n AICallNoteQualificationSyncTest -o MySandbox --result-format human --wait 5
+# Run all tests (26 total)
+sf apex run test -n AICallNoteServiceTest -n AICallNoteQualificationSyncTest -n TalkdeskNotesParserTest -n TalkdeskQualificationHandlerTest -o MySandbox --result-format human --wait 10
 ```
 
 ### AICallNoteServiceTest (9 tests)
@@ -160,6 +173,17 @@ sf apex run test -n AICallNoteServiceTest -n AICallNoteQualificationSyncTest -o 
 - Checkboxes never flip true → false
 - No Opportunity on note (no error)
 
+### TalkdeskNotesParserTest (7 tests)
+- Full notes (all 9 sections), partial notes, empty/null, multi-line values
+- No headers (only bullets), applyToRecord, matchHeader
+
+### TalkdeskQualificationHandlerTest (6 tests)
+- Insert with notes → fields parsed on Activity
+- Insert with notes + Opp link → synced to Opportunity
+- Update that adds Opp link → sync fires
+- Guardrails (no overwrite text, no flip checkboxes to false)
+- No Opp link (no error), blank notes (no error)
+
 ## Deploy Commands
 ```bash
 # Authenticate to sandbox
@@ -168,17 +192,77 @@ sf org login web -a MySandbox -r https://test.salesforce.com
 # Deploy
 sf project deploy start --source-dir force-app -o MySandbox
 
-# Run tests
-sf apex run test -n AICallNoteServiceTest -n AICallNoteQualificationSyncTest -o MySandbox --result-format human --wait 5
+# Run all tests
+sf apex run test -n AICallNoteServiceTest -n AICallNoteQualificationSyncTest -n TalkdeskNotesParserTest -n TalkdeskQualificationHandlerTest -o MySandbox --result-format human --wait 10
 ```
 
 ## Status
-- Sandbox: Deployed and passing (13/13 tests) as of 2026-03-06
+- Sandbox: Deployed and passing (26/26 tests) as of 2026-03-09
 - Production: Not yet deployed
 - External Client App: Created in sandbox, OAuth configured
+- Talkdesk Qualification: Deployed but **OFF by default** (CMDT kill switch)
 - Zoom integration: Not yet configured
 - CTI integration: Not yet configured
 - Permission set: Needs update to include 9 new qualification fields
+
+## Talkdesk Activity Qualification Parsing
+
+### How It Works
+1. **Talkdesk Activity created** with call notes in `talkdesk__Notes__c`
+2. **BEFORE INSERT**: `TalkdeskNotesParser` extracts `**Header:** value` sections → populates 9 custom fields on the Activity record (no extra DML)
+3. **AFTER INSERT** (if `talkdesk__Opportunity__c` is populated): `TalkdeskQualificationSync` syncs to Opportunity
+4. **AFTER UPDATE** (if Opp link added later by separate automation): Sync fires on the newly-linked Opp
+
+### Notes Format Parsed
+```
+**Customer Story:** Value text here
+**Inception or Switcher:** Switcher
+**Decision Maker Identified:** True
+**Business Challenges:** Value text here
+**Best Product Fit Identified:** True
+**Features and Benefits Discussed:** Value text here
+**Budget Confirmed:** False
+**Timeline Confirmed:** False
+**Verbal Commit:** False
+
+- Action items (ignored)
+```
+
+### CMDT Kill Switch: Talkdesk_Qualification_Config__mdt
+| Field | Type | Purpose |
+|---|---|---|
+| `Is_Active__c` | Checkbox | Global on/off (ships OFF) |
+| `User_Mode__c` | Picklist | `All_Users` or `Specific_Users` |
+| `User_Ids__c` | LongTextArea | Comma-separated Opp Owner User IDs |
+
+**To enable**: Setup → Custom Metadata Types → Talkdesk Qualification Config → Edit Default → Check Is Active → Set User Mode
+
+- Parsing (BEFORE INSERT) runs for all records when active
+- Opp sync (AFTER INSERT/UPDATE) is gated by User Mode + Opp Owner filter
+- Zero SOQL cost for config check (`getInstance()` uses application cache)
+- Test classes use `@TestVisible isActiveOverride` to bypass CMDT in test context
+
+### Custom Fields on talkdesk__Talkdesk_Activity__c
+Same 9 qualification field names as AI_Call_Note__c:
+`Customer_Story__c`, `Inception_Or_Switcher__c`, `Decision_Maker_Identified__c`, `Business_Challenges__c`, `Best_Product_Fit_Identified__c`, `Features_Benefits_Discussed__c`, `Budget_Confirmed__c`, `Timeline_Confirmed__c`, `Verbal_Commit__c`
+
+### Opp Sync Field Mapping (same as AI Call Notes)
+| Talkdesk Activity Field | Opportunity Field | Sync Rule |
+|---|---|---|
+| `Customer_Story__c` | `Customer_Story__c` | Write if Opp blank |
+| `Inception_Or_Switcher__c` | `Inception_or_Switcher__c` | Write if Opp blank |
+| `Decision_Maker_Identified__c` | `Decision_Maker_Identified__c` | Only false → true |
+| `Business_Challenges__c` | `Business_Challenge__c` (no "s") | Write if Opp blank |
+| `Best_Product_Fit_Identified__c` | `Best_Product_Fit_Identified__c` | Only false → true |
+| `Features_Benefits_Discussed__c` | `Features_and_Benefits_Discussed__c` | Write if Opp blank |
+| `Budget_Confirmed__c` | `Budget_Confirmed__c` | Only false → true |
+| `Timeline_Confirmed__c` | `Timeline_Confirmed__c` | Only false → true |
+| `Verbal_Commit__c` | `Verbal_Commit__c` | Only false → true |
+
+### Trigger Coexistence
+`TalkdeskQualificationTrigger` runs alongside `NbaTalkdeskActivityTrigger` (GTM OS project). Salesforce supports multiple triggers on the same object. They handle independent concerns:
+- **TalkdeskQualificationTrigger**: Notes parsing + Opp qualification sync
+- **NbaTalkdeskActivityTrigger**: Disposition detection, cooldown, platform events, cadence workflows
 
 ## Future Considerations
 - Update `AI_Call_Notes_Read_All` permission set with the 9 qualification fields
